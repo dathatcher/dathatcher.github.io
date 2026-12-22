@@ -1,0 +1,67 @@
+﻿name: Deploy owner-approved site
+on:
+  workflow_dispatch:
+    inputs:
+      inventory_sha256:
+        description: SHA-256 of the owner-approved artifact inventory
+        required: true
+        type: string
+permissions: {}
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Verify website against owner-approved inventory
+        env:
+          INVENTORY_BASE64: ${{ secrets.APPROVED_INVENTORY_BASE64 }}
+          EXPECTED_DIGEST: ${{ inputs.inventory_sha256 }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import base64, hashlib, json, os, pathlib, re
+          raw = base64.b64decode(os.environ['INVENTORY_BASE64'], validate=True)
+          expected = os.environ['EXPECTED_DIGEST']
+          if not re.fullmatch(r'[0-9a-f]{64}', expected) or hashlib.sha256(raw).hexdigest() != expected:
+              raise SystemExit('Inventory digest does not match owner-approved digest')
+          inventory = json.loads(raw)
+          if inventory.get('format') != 'journal-artifacts-sha256-v1' or not isinstance(inventory.get('files'), list):
+              raise SystemExit('Invalid inventory format')
+          root = pathlib.Path('site')
+          if not root.is_dir() or root.is_symlink():
+              raise SystemExit('Missing site directory')
+          expected_files = {}
+          for entry in inventory['files']:
+              name, digest = entry['path'], entry['sha256']
+              p = pathlib.PurePosixPath(name)
+              if not name or p.is_absolute() or '..' in p.parts or str(p) != name or name in expected_files or not re.fullmatch(r'[0-9a-f]{64}', digest):
+                  raise SystemExit('Invalid inventory entry')
+              expected_files[name] = digest
+          actual = {}
+          for p in root.rglob('*'):
+              if p.is_symlink(): raise SystemExit('Links are prohibited')
+              if p.is_file(): actual[p.relative_to(root).as_posix()] = hashlib.sha256(p.read_bytes()).hexdigest()
+              elif not p.is_dir(): raise SystemExit('Unexpected file type')
+          if actual != expected_files or 'index.html' not in actual:
+              raise SystemExit('Website does not exactly match inventory')
+          print('Verified', len(actual), 'website files against the approved inventory')
+          PY
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: site
+  deploy:
+    needs: prepare
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
